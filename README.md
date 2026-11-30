@@ -1,139 +1,51 @@
-# Pixel Bubble: a Material 3 Expressive SDDM theme
+# Pixel Bubble
 
-First visual prototype (0.6). A very large Pixel-style bubble clock in the centre, a login panel on
-the left, the wallpaper of the selected session behind it, colours from your own Matugen palette.
-Scope is exactly that: no widgets, weather, music, notifications or power menu.
+### A Material 3 Expressive SDDM Theme
 
-```
- ┌───────────────────────────────────────────────────────────────┐
- │  ┌─────────────┐                                              │
- │  │ morphing    │              ╭─╮ ╭─╮                         │
- │  │ profile     │              │ │ │ │      bubble digits      │
- │  │ [password ➜]│              ╰─╯ ╰─╯      (HH over MM)       │
- │  │ [account  ▾]│              ╭─╮ ╭─╮                         │
- │  │ [session  ▾]│              ╰─╯ ╰─╯                         │
- │  └─────────────┘            Monday · November 23               │
- └───────────────────────────────────────────────────────────────┘
-```
+A Pixel-inspired login screen with an expressive bubble clock, animated profile, dynamic wallpaper colors, and a Material 3 Expressive interface.
 
-## Requirements
+</div>
 
-Arch Linux, SDDM, and `python` (for the sync helper). The theme works with **either** SDDM greeter:
+---
 
-| Greeter | Needs | Optional |
-|---|---|---|
-| Qt 6 (`sddm-greeter-qt6`) | `qt6-declarative` 6.5+ (QtQuick, Shapes, Effects) | `qt6-wayland` for the preview on Niri; `qt6-imageformats` if a wallpaper is WebP |
-| Qt 5 (`sddm-greeter`) | `qt5-declarative` 5.15 (QtQuick 2, Shapes) | `qt5-wayland` for the preview on Niri; `qt5-imageformats` if a wallpaper is WebP |
+## Screenshots
 
-`install.sh` detects which greeter(s) you have and what is missing.
+### Light Mode
 
-## Qt 5 and Qt 6 greeters (what went wrong in 0.1)
+<p align="center">
+  <img src="images/image1.png" alt="Pixel Bubble - Light Mode" width="100%">
+</p>
 
-Version 0.1 was written for the Qt 6 greeter only (unversioned `import QtQuick`), because I could not
-inspect your SDDM. On a greeter running the Qt 5 QML engine that fails immediately with
-`Main.qml: Library import requires a version` and SDDM shows its own error page. 0.1's installer also
-could not tell, because it only looked for QML errors that carry a line number.
+### Dark Mode
 
-0.2 ships the theme twice and chooses at run time, so it does not matter which greeter SDDM starts:
+<p align="center">
+  <img src="images/image2.png" alt="Pixel Bubble - Dark Mode" width="100%">
+</p>
 
-* `theme/Main.qml` only imports `QtQuick 2.15` (valid on both engines). It tries `v6/Main.qml`,
-  and if that fails to load it tries `v5/Main.qml`.
-* `v6/` is the source of truth. `v5/` is generated from it by `tools/make_v5.py` (the only differences:
-  `QtQuick.Shapes 1.15` and a `ShaderEffect` avatar mask instead of `MultiEffect`; no extra package).
-* If neither loads, you get a plain **emergency login** (user + password, no styling) instead of a blank
-  screen, with the command to see why. You can always sign in.
-* `install.sh` now loads the theme once per installed greeter and only activates it when the theme
-  itself reports `loaded variant vN`; an import failure, a crash, or silence all mean "not activated".
-* The theme logs which variant loaded: `journalctl -b -u sddm | grep pixel-bubble`.
+---
 
-## Changes in 0.6 (from your screenshots)
+## Features
 
-* **Black text: the real cause, finally.** In your latest screenshots nearly every `on*` colour was
-  pure black in both schemes: the text on the tonal pills, the date, the toolbar icons, the loading
-  shape, the digit outlines. The exception was `on_surface_variant`, and that is what gave it away: the
-  properties were called `onSurface`, `onPrimary`, `onSecondaryContainer`, `onTint`, ... and QML treats a
-  property named `on` + capital letter like a signal handler when the rest of the name is also a property
-  of the same object (`surface`, `primary`, `tint`, ...). Such a property silently never receives its
-  value and stays at its default, black. `onSurfaceVariant` escaped because there is no `surfaceVariant`
-  property. Every earlier fix (palette repair, the QML contrast guard) was aimed at the wrong place.
-  The properties are now `fgSurface`, `fgPrimary`, ..., `fgTint`, `fgAccent`, and `tests/check_qml.py`
-  fails if anyone declares an `on<Capital>` property again. The helper's contrast repair from 0.5 stays:
-  it is still the right thing to do for palettes that really have unreadable text roles.
-* **The panel goes to the top-left corner**, not the vertical middle: it starts in the centre, then glides
-  up and to the left. The account/session lists open into the space below it, and the number of rows is
-  calculated from that space (instead of running off the bottom of the screen). Portrait screens keep
-  the panel at the bottom.
-* **Pictures in the account selector**: the header badge shows the selected user's picture inside the
-  coloured ring, and every account tile in the list has its own picture (the first letter if there is
-  none), taken from SDDM's user model.
+- Material 3 Expressive-inspired design
+- Large animated Pixel-style bubble clock
+- Dynamic colors from your existing Matugen palette
+- Wallpaper synchronization for supported desktop environments
+- Light and dark appearance with animated switching
+- Animated profile avatar and password input
+- User and session selection
+- Qt 5 and Qt 6 greeter support
+- Automatic QML variant detection
+- Emergency login fallback if the theme fails to load
+- Preview the theme without logging out
 
-## Changes in 0.5
+## Installation
 
-* **Black text, second attempt (the cause was something else, see 0.6).** Measuring the pixels of your screenshots showed that texts using the
-  palette's `on_surface`, `on_primary` and `on_secondary_container` were pure `#000000` in BOTH the light
-  and the dark scheme, and that my 0.4 "guard" (colour maths in QML) had not helped. I could not tell from
-  the screenshots why, so the maths no longer lives in QML at all: the sync helper now publishes
-  **complete, already-checked schemes** (every role present, every text colour at least 4.5:1 on the
-  surfaces it sits on; repairs are printed, e.g. `repaired: on_surface #000000 -> #e6e1e9`) and
-  `Theme.qml` only reads finished colours. At start the theme logs the text colour it resolved and the
-  value that was published (`journalctl -b -u sddm | grep pixel-bubble`), so if black text ever comes back,
-  that line says whether the published value or the QML is at fault.
-* **Day/night and power buttons** are now in a button group above the avatar. The day/night circle grows
-  out of that button. The power button opens a small menu (Sleep, Restart, Shut down) that floats over the
-  avatar: Sleep happens at once, Restart and Shut down need a second press within three seconds (a thin bar
-  shows the time left). Actions SDDM reports as unavailable are dimmed. In preview/test mode none of
-  them is available, so every row is dimmed there; they work at a real login.
-* **Wallpaper comes from Quickshell.** The helper looks through the Quickshell config and state folders
-  (End-4's `config.json` and `path.txt`, any JSON key that mentions "wallpaper", plain path files) and
-  uses that wallpaper for every compositor; a `wallpaper_niri` / `wallpaper_hyprland` line in `sync.conf`
-  still wins for that compositor, and `shared_fallback = never` brings back the per-compositor tool
-  detection. `--dry-run -v` lists every candidate it found.
-* **Design pass, in Material 3 Expressive terms** (the previous look was a translucent card with an
-  outline and three identical grey pills, which is what makes a UI read as generated):
-  * the card is an opaque tonal surface with very large corners; no outline, no glass;
-  * rows are colour-coded instead of grey: account in the secondary container, session in the tertiary
-    container, each with a strongly coloured badge;
-  * options open as a **segmented list**: separate tiles with small gaps, big radii on the outer corners
-    of the group and small ones between tiles; the selected tile springs into a full pill;
-  * the toolbar is a **button group**: a pressed button widens and turns squarer while its neighbour
-    gives way;
-  * the password field is a Material **filled** field with an **active indicator** that grows out from
-    the middle (no outline ring), and the busy state is the Material **loading indicator**, a shape that
-    keeps morphing while it turns;
-  * stronger type hierarchy (bold name, medium labels with tracking) and the date as a two-part tonal
-    split pill (weekday | date | AM/PM badge).
+### Quick Install
 
-## Changes in 0.4
+Install the latest version directly from GitHub:
 
-* **Start-up sequence.** The panel first appears in the middle of the screen (it rises in, row by row),
-  then glides to the left with an emphasized ease; as it leaves, the clock starts its own entrance
-  (the digits form out of other digits) and the day/night button fades in.
-* **Clock jiggle.** Moving the pointer onto the clock (or tapping it) makes the four digits wobble and
-  squash like jelly, one after the other.
-* **Day/night button** (since 0.5 in the panel, above the avatar). Press it and the other scheme is revealed inside a circle that grows
-  out of the button, like Telegram's theme switch: the old look is frozen in a snapshot, the scheme
-  changes underneath, and a growing circular hole in the snapshot shows the new one. The icon shows the
-  scheme you can switch to (sun while dark, moon while light).
-  * Where the second scheme comes from: Matugen-based setups only generate one scheme at a time, so
-    the helper publishes an opposite scheme next to it. If your palette file contains both (e.g.
-    `matugen --json hex`), they are used exactly. Otherwise it is **derived** from the published one:
-    each colour keeps its hue and chroma and moves to the Material tone it has in the other scheme. For a
-    teal seed this lands within a few units of Material's real light values, but it is not guaranteed to
-    equal what Matugen itself would produce. `sddm-pixel-bubble-sync --dry-run` says which one you got.
-  * The choice is not remembered: the greeter cannot write anywhere, so every login starts in the
-    scheme your desktop currently uses.
-  * Needs `QtQuick.Effects` (Qt 6) or a working ShaderEffect (Qt 5). Without them the scheme still
-    switches, just without the animation (logged as "circular reveal unavailable").
-* **Black text on dark** (0.4 attempt, replaced in 0.5, see above).
-
-## Changes in 0.3 (from your screenshot)
-
-* **Clock** now follows Pixel's Bubble style: very fat digits whose counters shrink to a slit (0) or a
-  dot (6, 8, 9), each with a thin dark line and a wide light ring like a sticker, stacked 2x2 and
-  overlapping, in four tones of your palette (primary, primary container, tertiary container,
-  secondary). Digits still morph into each other when the time changes. (Pixel additionally shows the
-  wallpaper inside a flower-shaped cut-out; that is not done here.)
-* **`[object Object]`** under the clock was my bug (`Qt.locale().toString()` is not a date formatter in
+```bash
+curl -fsSL https://raw.githubusercontent.com/gwdvzz/material-sddm/main/install-online.sh | bashct Object]`** under the clock was my bug (`Qt.locale().toString()` is not a date formatter in
   QML). The date now uses `Qt.formatDate()`.
 * **Password typing**: every character is a bubble that pops in as a circle and morphs into a Material
   shape (cookie, clover, leaf, flower, pentagon ...); on every key press all bubbles move on to a new
