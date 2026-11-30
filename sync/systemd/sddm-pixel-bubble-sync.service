@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish wallpaper and palette for the Pixel Bubble login screen
+# A burst of wallpaper changes must never leave the path unit in a failed state.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Wallpaper switchers update their config first and the Matugen colours a moment later; on slow
+# hardware that can take a few seconds. Waiting here means one run sees the finished result (the
+# path unit does not watch while this service runs). Raise it if the colours lag behind the wallpaper.
+ExecStartPre=/usr/bin/sleep 4
+ExecStart=%h/.local/bin/sddm-pixel-bubble-sync --quiet
+# exit status 3 only means "published, but something could not be resolved"
+SuccessExitStatus=3
+Nice=19
+IOSchedulingClass=idle

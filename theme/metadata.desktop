@@ -1,0 +1,13 @@
+[SddmGreeterTheme]
+Name=Pixel Bubble
+Description=Material 3 Expressive login theme: bubble clock, morphing profile, per-session wallpaper and Matugen colours
+Author=pixel-bubble
+Copyright=
+License=MIT
+Type=sddm-theme
+Version=0.1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=pixel-bubble
+Theme-API=2.0
+QTVersion=6

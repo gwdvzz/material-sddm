@@ -1,0 +1,63 @@
+# Pixel Bubble sync settings  (~/.config/sddm-pixel-bubble/sync.conf)
+#
+# Everything is optional. By default the helper looks at your real configuration:
+#   palette    End-4 generated colors.json, Caelestia scheme.json, or a .json written by a
+#              template in ~/.config/matugen/config.toml
+#   Hyprland   hyprpaper.conf, or exec/exec-once lines (swaybg, swww/awww, wbg)
+#   Niri       spawn-at-startup lines in config.kdl (swaybg, swww/awww, wbg)
+#   Quickshell the wallpaper your Quickshell shell stores (End-4's config.json, a path.txt, or any
+#              JSON key that mentions "wallpaper" under the Quickshell config/state folders); this is
+#              tried FIRST, then the compositors' own wallpaper tools
+#
+# If a compositor's wallpaper cannot be determined, nothing is published for it and the helper
+# says why. Use the options below to tell it explicitly. Run  sddm-pixel-bubble-sync --dry-run
+# to see what it would do. Lines starting with # are ignored.
+
+# --- palette -------------------------------------------------------------------------------
+# JSON palette to publish instead of auto-detection (flat colour table, Caelestia scheme.json,
+# or `matugen ... --json hex` output). If you set this and the file is unusable the helper
+# stops with an error instead of falling back to some other file.
+#colors = ~/.local/state/quickshell/user/generated/colors.json
+
+# Which scheme to publish when the source contains both light and dark. auto|dark|light
+#mode = auto
+
+# --- wallpapers ----------------------------------------------------------------------------
+# An image path per compositor, or a file whose first line is the image path (many shells and
+# wallpaper scripts keep such a file).
+#wallpaper_niri = ~/Pictures/wallpapers/niri.png
+#wallpaper_hyprland = ~/Pictures/wallpapers/hyprland.png
+#wallpaper_niri_from_file = ~/.local/state/my-wallpaper-script/niri.txt
+#wallpaper_hyprland_from_file = ~/.local/state/my-wallpaper-script/hyprland.txt
+
+# Wallpaper for sessions that are neither Niri nor Hyprland. Without this, other sessions show
+# the plain palette backdrop (no wallpaper is guessed).
+#wallpaper_default = ~/Pictures/wallpapers/default.png
+
+# One wallpaper shared by every compositor (a shell-managed wallpaper). Normally detected for
+# you from End-4 / Caelestia state; set it here for any other setup.
+#wallpaper_shared = ~/Pictures/wallpapers/current.png
+#wallpaper_shared_from_file = ~/.local/state/some-shell/wallpaper-path.txt
+
+# Quickshell is the default wallpaper source: the helper looks through ~/.config/illogical-impulse,
+# ~/.config/quickshell and ~/.local/state/quickshell for the wallpaper your shell shows and uses it
+# for every compositor. A wallpaper_niri / wallpaper_hyprland line above wins for that compositor.
+# If one compositor does NOT run the shell (say Niri uses swaybg), either name its wallpaper above
+# or set this to "never" so the wallpaper tools in each compositor's own config are used instead.
+#shared_fallback = never
+
+# When the helper runs inside your Niri/Hyprland session it also asks the running wallpaper tool
+# (awww/swww query, hyprpaper, a running swaybg) what it displays, for the compositor you are in.
+# That catches wallpapers set by a script. Set "no" to disable.
+#live_query = yes
+
+# --- look ------------------------------------------------------------------------------------
+# 12, 24 or auto (follow the locale)
+#clock_format = auto
+# Font for the date and panel text (must be installed system-wide, the greeter cannot see
+# fonts in your home directory). Empty = the default system font.
+#font_family =
+
+# --- advanced -----------------------------------------------------------------------------
+# Where the files are published (must match what install.sh created).
+#state_dir = /var/lib/sddm-pixel-bubble

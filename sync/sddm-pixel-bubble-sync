@@ -1,0 +1,1028 @@
+#!/usr/bin/env python3
+"""sddm-pixel-bubble-sync
+
+Publishes what the Pixel Bubble SDDM theme needs from your user session:
+
+  * the Matugen colour palette that is already generated for your desktop
+  * the wallpaper of each compositor (Niri, Hyprland), resolved from the real
+    compositor / wallpaper-tool configuration
+
+SDDM's greeter runs as the "sddm" user and cannot read your home directory, so
+the helper copies the wallpapers and writes the palette into a directory that
+install.sh created for this purpose (default /var/lib/sddm-pixel-bubble, owned
+by you, world-readable). It runs entirely as your own user: no root, no daemon,
+no sudo. Run it again (or hook it into your wallpaper-change script) whenever
+the wallpaper or palette changes.
+
+It never guesses: when a palette or a compositor's wallpaper cannot be
+determined from the existing setup, it says so and publishes nothing for it.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import unquote
+
+DEFAULT_STATE_DIR = "/var/lib/sddm-pixel-bubble"
+COMPOSITORS = ("niri", "hyprland")
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
+MAX_TEXT_BYTES = 512 * 1024
+
+ROLES = [
+    "surface", "on_surface", "on_surface_variant", "surface_container_low", "surface_container",
+    "surface_container_high", "surface_container_highest",
+    "primary", "on_primary", "primary_container", "on_primary_container",
+    "secondary", "on_secondary", "secondary_container", "on_secondary_container",
+    "tertiary", "on_tertiary", "tertiary_container", "on_tertiary_container",
+    "error", "on_error", "error_container", "on_error_container",
+    "outline", "outline_variant", "scrim",
+]
+REQUIRED_ROLES = ("primary", "on_primary", "surface", "on_surface")
+
+VIDEO_EXT = {".mp4", ".webm", ".mkv", ".mov", ".avi"}
+SHELL_BINARIES = {"qs", "quickshell", "caelestia"}
+
+
+# ------------------------------------------------------------------------ utils
+
+def read_text(path, limit=MAX_TEXT_BYTES):
+    try:
+        if path.stat().st_size > limit:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def expand(value, home):
+    value = value.strip().strip("'\"")
+    if value.startswith("file://"):                 # some shells store the path as a file URL
+        value = unquote(value[len("file://"):])
+    value = value.replace("$HOME", str(home)).replace("${HOME}", str(home))
+    if value.startswith("~"):
+        value = str(home) + value[1:]
+    return os.path.expandvars(value)
+
+
+def parse_kv_file(path):
+    """sync.conf: key = value, # comments."""
+    out = {}
+    text = read_text(path)
+    if text is None:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip().lower()] = v.strip()
+    return out
+
+
+def split_command(text):
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+# ---------------------------------------------------------------------- palette
+
+def norm_hex(value):
+    if not isinstance(value, str):
+        return None
+    v = value.strip().lstrip("#").lower()
+    if re.fullmatch(r"[0-9a-f]{3}", v):
+        v = "".join(c * 2 for c in v)
+    if re.fullmatch(r"[0-9a-f]{8}", v):
+        v = v[:6]
+    return v if re.fullmatch(r"[0-9a-f]{6}", v) else None
+
+
+def snake(key):
+    key = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()
+    key = re.sub(r"^m3_?", "", key)
+    return key.replace("-", "_")
+
+
+def value_to_hex(value, mode):
+    if isinstance(value, str):
+        return norm_hex(value)
+    if isinstance(value, dict):
+        for k in (mode, "default", "dark", "light", "hex", "color"):
+            if k in value:
+                got = value_to_hex(value[k], mode)
+                if got:
+                    return got
+    return None
+
+
+def luminance(hex6):
+    r, g, b = (int(hex6[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+# --- opposite scheme -------------------------------------------------------------------------
+# The day/night button needs both schemes. If the palette source contains both (matugen --json),
+# they are used as they are. Otherwise the opposite scheme is DERIVED from the published one: every
+# role keeps its hue and chroma and moves to the tone (CIE L*, which is what Material's HCT "tone"
+# is) that role has in the other scheme. It is close to, not identical with, what Matugen would
+# generate for that mode; no new palette and no new colour source is involved.
+
+TONES = {
+    "dark": {
+        "surface": 6, "surface_container_low": 10, "surface_container": 12, "surface_container_high": 17,
+        "surface_container_highest": 22, "on_surface": 90, "on_surface_variant": 80, "outline": 60,
+        "outline_variant": 30, "primary": 80, "on_primary": 20, "primary_container": 30,
+        "on_primary_container": 90, "secondary": 80, "on_secondary": 20, "secondary_container": 30,
+        "on_secondary_container": 90, "tertiary": 80, "on_tertiary": 20, "tertiary_container": 30,
+        "on_tertiary_container": 90, "error": 80, "on_error": 20, "error_container": 30,
+        "on_error_container": 90, "scrim": 0,
+    },
+    "light": {
+        "surface": 98, "surface_container_low": 96, "surface_container": 94, "surface_container_high": 92,
+        "surface_container_highest": 90, "on_surface": 10, "on_surface_variant": 30, "outline": 50,
+        "outline_variant": 80, "primary": 40, "on_primary": 100, "primary_container": 90,
+        "on_primary_container": 10, "secondary": 40, "on_secondary": 100, "secondary_container": 90,
+        "on_secondary_container": 10, "tertiary": 40, "on_tertiary": 100, "tertiary_container": 90,
+        "on_tertiary_container": 10, "error": 40, "on_error": 100, "error_container": 90,
+        "on_error_container": 10, "scrim": 0,
+    },
+}
+
+_WHITE = (0.95047, 1.0, 1.08883)
+
+
+def _to_lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _from_lin(c):
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (max(c, 0.0) ** (1 / 2.4)) - 0.055
+
+
+def hex_to_lab(h):
+    r, g, b = (_to_lin(int(h[i:i + 2], 16) / 255) for i in (0, 2, 4))
+    x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b
+
+    def f(t):
+        return t ** (1 / 3) if t > 216 / 24389 else (24389 / 27 * t + 16) / 116
+
+    fx, fy, fz = f(x / _WHITE[0]), f(y / _WHITE[1]), f(z / _WHITE[2])
+    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+
+
+def lab_to_rgb(L, a, b):
+    fy = (L + 16) / 116
+    fx, fz = fy + a / 500, fy - b / 200
+
+    def finv(t):
+        return t ** 3 if t ** 3 > 216 / 24389 else (116 * t - 16) / (24389 / 27)
+
+    x, y, z = _WHITE[0] * finv(fx), _WHITE[1] * finv(fy), _WHITE[2] * finv(fz)
+    r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+    g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+    bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+    return _from_lin(r), _from_lin(g), _from_lin(bl)
+
+
+def retone(h, tone):
+    """Same hue and chroma as colour h, but at the given tone (L*); chroma is reduced until it fits sRGB."""
+    if tone <= 0:
+        return "000000"
+    if tone >= 100:
+        return "ffffff"
+    L, a, b = hex_to_lab(h)
+    import math
+    chroma, hue = math.hypot(a, b), math.atan2(b, a)
+    for step in range(40, -1, -1):
+        k = step / 40
+        rgb = lab_to_rgb(tone, chroma * k * math.cos(hue), chroma * k * math.sin(hue))
+        if all(-0.0005 <= c <= 1.0005 for c in rgb):
+            return "".join("%02x" % max(0, min(255, round(c * 255))) for c in rgb)
+    return "%02x%02x%02x" % ((round(tone * 2.55),) * 3)
+
+
+def derive_opposite(colors, mode):
+    target = "light" if mode == "dark" else "dark"
+    table = TONES[target]
+    return {role: retone(h, table[role]) for role, h in colors.items() if role in table}, target
+
+
+def contrast_ratio(h1, h2):
+    def lum(h):
+        r, g, b = (_to_lin(int(h[i:i + 2], 16) / 255) for i in (0, 2, 4))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    a, b = lum(h1), lum(h2)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+# --- complete and readable ---------------------------------------------------------------------
+# The theme only reads finished colours (no maths in QML). So the helper makes sure that every role
+# exists and that every text colour has real contrast on the surfaces it sits on. A source that gives
+# a black on_surface on a dark surface, or leaves roles out, is repaired here and the repair is reported.
+
+ON_PAIRS = [
+    ("on_surface", ["surface", "surface_container_low", "surface_container", "surface_container_high", "surface_container_highest"]),
+    ("on_surface_variant", ["surface", "surface_container_low", "surface_container", "surface_container_high", "surface_container_highest"]),
+    ("on_primary", ["primary"]), ("on_secondary", ["secondary"]), ("on_tertiary", ["tertiary"]),
+    ("on_primary_container", ["primary_container"]), ("on_secondary_container", ["secondary_container"]),
+    ("on_tertiary_container", ["tertiary_container"]),
+    ("on_error", ["error"]), ("on_error_container", ["error_container"]),
+]
+# which role a missing or repaired colour borrows its hue and chroma from
+BASE_OF = {
+    "surface_container_low": "surface", "surface_container": "surface", "surface_container_high": "surface",
+    "surface_container_highest": "surface", "on_surface": "surface", "on_surface_variant": "surface",
+    "outline": "surface", "outline_variant": "surface",
+    "primary_container": "primary", "on_primary": "primary", "on_primary_container": "primary",
+    "secondary_container": "secondary", "on_secondary": "secondary", "on_secondary_container": "secondary",
+    "tertiary_container": "tertiary", "on_tertiary": "tertiary", "on_tertiary_container": "tertiary",
+}
+ERROR_DEFAULTS = {
+    "dark": {"error": "ffb4ab", "on_error": "690005", "error_container": "93000a", "on_error_container": "ffdad6"},
+    "light": {"error": "ba1a1a", "on_error": "ffffff", "error_container": "ffdad6", "on_error_container": "410002"},
+}
+
+
+def finalize_scheme(colors, mode):
+    """Returns (complete colours, list of human-readable repairs)."""
+    out = dict(colors)
+    notes = []
+    for role, tone in TONES[mode].items():
+        if role in out:
+            continue
+        if role == "scrim":
+            out[role] = "000000"
+        elif role in ERROR_DEFAULTS[mode]:
+            out[role] = ERROR_DEFAULTS[mode][role]
+        else:
+            out[role] = retone(out[BASE_OF.get(role, "primary")], tone)
+    for fg, bgs in ON_PAIRS:
+        backgrounds = [out[b] for b in bgs]
+        ratio = min(contrast_ratio(out[fg], b) for b in backgrounds)
+        if ratio >= 4.5:
+            continue
+        avg = sum(luminance(b) for b in backgrounds) / len(backgrounds)
+        light_text = avg < 0.3
+        base = out[BASE_OF.get(fg, "surface")]
+        fixed = None
+        for tone in ((92, 96, 98, 100) if light_text else (8, 4, 2, 0)):
+            cand = retone(base, tone)
+            if min(contrast_ratio(cand, b) for b in backgrounds) >= 4.5:
+                fixed = cand
+                break
+        if fixed is None:
+            fixed = "ffffff" if light_text else "000000"
+        notes.append("%s #%s -> #%s (contrast was %.1f:1)" % (fg, out[fg], fixed, ratio))
+        out[fg] = fixed
+    return out, notes
+
+
+def _table_to_colors(table, mode):
+    colors = {}
+    for key, value in table.items():
+        role = snake(str(key))
+        if role in ROLES:
+            got = value_to_hex(value, mode)
+            if got:
+                colors[role] = got
+    return colors
+
+
+def extract_palette(obj, mode_pref):
+    """Accepts the formats Matugen-based setups produce:
+         flat   {"primary": "#d0bcff", "on_primary": ...}             (End-4 colors.json)
+         scheme {"mode": "dark", "colours": {"primary": "d0bcff"}}     (Caelestia scheme.json)
+         matugen {"colors": {"dark": {...}, "light": {...}}}           (matugen --json hex, 2.x)
+         matugen {"colors": {"primary": {"dark": .., "light": ..}}}    (matugen --json hex, 3.x)
+       Returns (colors, mode, alt) or None. alt is the exact opposite scheme when the source
+       contains both, otherwise None (the caller derives one)."""
+    if not isinstance(obj, dict):
+        return None
+    mode = obj.get("mode") if obj.get("mode") in ("dark", "light") else None
+    if mode is None and isinstance(obj.get("is_dark_mode"), bool):
+        mode = "dark" if obj["is_dark_mode"] else "light"
+
+    table = None
+    alt_table = None
+    if isinstance(obj.get("colours"), dict):
+        table = obj["colours"]
+    elif isinstance(obj.get("colors"), dict):
+        table = obj["colors"]
+        if isinstance(table.get("dark"), dict) or isinstance(table.get("light"), dict):
+            pick = mode_pref if mode_pref in ("dark", "light") else (mode or "dark")
+            other = "light" if pick == "dark" else "dark"
+            have_pick = isinstance(table.get(pick), dict)
+            chosen = pick if have_pick else other
+            alt_name = other if have_pick else pick
+            alt_table = table.get(alt_name) if isinstance(table.get(alt_name), dict) else None
+            table = table.get(chosen)
+            mode = chosen
+        elif mode_pref in ("dark", "light"):
+            mode = mode_pref        # per-role dark/light values: honour the request
+    else:
+        table = obj
+    if not isinstance(table, dict):
+        return None
+
+    colors = _table_to_colors(table, mode or "dark")
+    if any(r not in colors for r in REQUIRED_ROLES):
+        return None
+    if mode is None:
+        mode = "dark" if luminance(colors["surface"]) < 0.5 else "light"
+
+    alt = None
+    if alt_table is not None:
+        alt = _table_to_colors(alt_table, "light" if mode == "dark" else "dark")
+    elif isinstance(obj.get("colors"), dict) and not isinstance(obj["colors"].get("dark"), dict):
+        # matugen 3.x: every role carries both values
+        other = "light" if mode == "dark" else "dark"
+        both = {k: v for k, v in obj["colors"].items() if isinstance(v, dict) and other in v}
+        if both:
+            alt = _table_to_colors({k: v[other] for k, v in both.items()}, other)
+    if alt is not None and any(r not in alt for r in REQUIRED_ROLES):
+        alt = None
+    return colors, mode, alt
+
+
+def load_palette_file(path, mode_pref):
+    text = read_text(path)
+    if text is None:
+        return None
+    try:
+        return extract_palette(json.loads(text), mode_pref)
+    except ValueError:
+        return None
+
+
+def matugen_outputs(home, xdg):
+    """JSON files that the user's Matugen config writes (output_path entries)."""
+    cfg = xdg / "matugen" / "config.toml"
+    text = read_text(cfg)
+    if text is None:
+        return []
+    paths = []
+    try:
+        import tomllib
+        data = tomllib.loads(text)
+        for tpl in (data.get("templates") or {}).values():
+            if isinstance(tpl, dict) and isinstance(tpl.get("output_path"), str):
+                paths.append(tpl["output_path"])
+    except Exception:
+        paths = re.findall(r'output_path\s*=\s*["\']([^"\']+)["\']', text)
+    out = []
+    for p in paths:
+        pp = Path(expand(p, home))
+        if pp.suffix.lower() == ".json" and pp not in out:
+            out.append(pp)
+    return out
+
+
+def find_palette(home, xdg, cfg, cli_colors, mode_pref):
+    """Returns (colors, mode, alt, source_description, notes)."""
+    notes = []
+    explicit = cli_colors or cfg.get("colors")
+    if explicit:
+        p = Path(expand(explicit, home))
+        got = load_palette_file(p, mode_pref)
+        if got:
+            return got[0], got[1], got[2], "configured: %s" % p, notes
+        notes.append("configured palette file %s is missing or is not a recognised Matugen palette; "
+                     "not falling back to other files because you asked for this one" % p)
+        return None, None, None, None, notes
+
+    candidates = [
+        (home / ".local/state/quickshell/user/generated/colors.json", "End-4 / illogical-impulse generated colours"),
+        (home / ".local/state/caelestia/scheme.json", "Caelestia scheme"),
+    ]
+    for p in matugen_outputs(home, xdg):
+        candidates.append((p, "Matugen output_path from config.toml"))
+    tried = []
+    for p, label in candidates:
+        if not p.is_file():
+            continue
+        got = load_palette_file(p, mode_pref)
+        if got:
+            return got[0], got[1], got[2], "%s (%s)" % (p, label), notes
+        tried.append(str(p))
+    if tried:
+        notes.append("found but not a usable palette: " + ", ".join(tried))
+    notes.append("no generated Matugen palette found. Point to it with  colors = /path/to/palette.json  in "
+                 "~/.config/sddm-pixel-bubble/sync.conf (or --colors), see README")
+    return None, None, None, None, notes
+
+
+# ------------------------------------------------------------------- wallpapers
+
+def sniff_image(path):
+    """Returns the extension for a real still image, or None."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    if head[:2] == b"BM":
+        return ".bmp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"                               # shown as a still (first frame)
+    return None
+
+
+def check_image(path_str, home):
+    """Returns (Path, ext, None) for a usable image or (None, None, reason)."""
+    p = Path(expand(path_str, home))
+    if not p.is_absolute():
+        return None, None, "%r is not an absolute path" % path_str
+    if p.is_dir():
+        return None, None, "%s is a directory (folder/rotating wallpapers are not supported)" % p
+    if not p.is_file():
+        return None, None, "%s does not exist" % p
+    if p.suffix.lower() in VIDEO_EXT:
+        return None, None, "%s is an animated/video wallpaper; the theme shows still images only" % p
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return None, None, "cannot read %s (%s)" % (p, e)
+    if size > MAX_IMAGE_BYTES:
+        return None, None, "%s is larger than %d MB" % (p, MAX_IMAGE_BYTES // 1024 // 1024)
+    ext = sniff_image(p)
+    if ext is None:
+        return None, None, "%s is not a PNG, JPEG, WebP, GIF or BMP image" % p
+    return p, ext, None
+
+
+def first_line(path):
+    text = read_text(path, 8192)
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def path_from_command(argv):
+    """Image path if argv invokes a known wallpaper tool, else None."""
+    for i, tok in enumerate(argv):
+        if " " in tok and i > 0:
+            inner = path_from_command(split_command(tok))
+            if inner:
+                return inner
+        base = os.path.basename(tok)
+        rest = argv[i + 1:]
+        if base == "swaybg":
+            for j, a in enumerate(rest):
+                if a in ("-i", "--image") and j + 1 < len(rest):
+                    return rest[j + 1]
+                if a.startswith("--image="):
+                    return a.split("=", 1)[1]
+        elif base in ("swww", "awww"):
+            if "img" in rest:
+                tail = [a for a in rest[rest.index("img") + 1:] if not a.startswith("-")]
+                # option values (e.g. "-t grow") also land in `tail`; prefer something path-like
+                pathlike = [a for a in tail if "/" in a or a.startswith("~") or a.startswith("$")]
+                pick = pathlike or tail
+                if pick:
+                    return pick[-1]
+        elif base == "wbg":
+            plain = [a for a in rest if not a.startswith("-")]
+            if plain:
+                return plain[-1]
+    return None
+
+
+def mentions_shell(argv):
+    for tok in argv:
+        if os.path.basename(tok) in SHELL_BINARIES:
+            return True
+        if " " in tok:
+            if mentions_shell(split_command(tok)):
+                return True
+    return False
+
+
+def looks_wallpaper_related(argv):
+    """Startup commands that may set a wallpaper but cannot be resolved automatically."""
+    joined = " ".join(argv).lower()
+    if any(w in joined for w in ("wall", "paper", "swww", "awww", "bg")):
+        return True
+    return any(t.endswith(".sh") or "/scripts/" in t for t in argv)
+
+
+def strip_fit(path):
+    return re.sub(r"^(contain|cover|tile):", "", path.strip())
+
+
+def parse_hyprpaper(text):
+    paths = []
+    for line in text.splitlines():
+        s = line.split("#", 1)[0].strip()
+        m = re.match(r"^wallpaper\s*=\s*([^,]*),\s*(.+)$", s)
+        if m:
+            paths.append(strip_fit(m.group(2)))
+    for blk in re.finditer(r"wallpaper\s*\{([^}]*)\}", text, re.S):
+        m = re.search(r"^\s*path\s*=\s*(.+?)\s*$", blk.group(1), re.M)
+        if m:
+            paths.append(strip_fit(m.group(1)))
+    return paths
+
+
+def hypr_commands(conf_dir):
+    """(source file, argv) for every exec / exec-once line under ~/.config/hypr."""
+    cmds = []
+    files = []
+    if conf_dir.is_dir():
+        for root, dirs, names in os.walk(conf_dir):
+            depth = len(Path(root).relative_to(conf_dir).parts)
+            if depth >= 3:
+                dirs[:] = []
+            for n in sorted(names):
+                if n.endswith(".conf") and n != "hyprpaper.conf":
+                    files.append(Path(root) / n)
+    for f in files[:60]:
+        text = read_text(f)
+        if text is None:
+            continue
+        variables = dict(re.findall(r"^\s*\$(\w+)\s*=\s*(.+?)\s*$", text, re.M))
+        for line in text.splitlines():
+            s = line.split("#", 1)[0] if not line.lstrip().startswith("exec") else line
+            m = re.match(r"^\s*exec(?:-once)?\s*=\s*(.+)$", s)
+            if not m:
+                continue
+            cmd = m.group(1)
+            for name in sorted(variables, key=len, reverse=True):
+                cmd = cmd.replace("$" + name, variables[name])
+            cmds.append((f, split_command(cmd)))
+    return cmds
+
+
+def niri_commands(config_kdl):
+    cmds = []
+    text = read_text(config_kdl)
+    if text is None:
+        return None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        m = re.match(r"^(spawn-at-startup|spawn-sh-at-startup)\b(.*)$", s)
+        if not m:
+            continue
+        toks = [t.replace('\\"', '"').replace("\\\\", "\\")
+                for t in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2))]
+        if not toks:
+            continue
+        if m.group(1) == "spawn-sh-at-startup" or len(toks) == 1:
+            argv = split_command(toks[0])
+        else:
+            argv = toks
+        cmds.append(argv)
+    return cmds
+
+
+class Resolution:
+    def __init__(self, path=None, how="", reason="", ext=None):
+        self.path, self.how, self.reason, self.ext = path, how, reason, ext
+
+    @property
+    def ok(self):
+        return self.path is not None
+
+
+def resolved(raw, how, home):
+    p, ext, why = check_image(raw, home)
+    if p is None:
+        return Resolution(reason="%s -> %s" % (how, why))
+    return Resolution(p, how, ext=ext)
+
+
+def running_compositor():
+    """Which of our compositors this process is running under, if any."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return "hyprland"
+    if os.environ.get("NIRI_SOCKET"):
+        return "niri"
+    return None
+
+
+def run_text(argv, timeout=3):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def query_running_wallpaper():
+    """Ask the wallpaper tools what they display right now. Only meaningful for the compositor this
+    process runs under (it catches wallpapers that a script set with swww/awww/swaybg/hyprpaper).
+    Returns (path, how) or None."""
+    for tool in ("awww", "swww"):
+        m = re.search(r"image:\s*(\S.*?)\s*$", run_text([tool, "query"]), re.M)
+        if m:
+            return m.group(1), "%s query of the running session" % tool
+    m = re.search(r"=\s*(/\S.*?)\s*$", run_text(["hyprctl", "hyprpaper", "listactive"]), re.M)
+    if m:
+        return m.group(1), "hyprpaper listactive of the running session"
+    for line in run_text(["pgrep", "-a", "-u", str(os.getuid()), "swaybg"]).splitlines():
+        got = path_from_command(split_command(line.split(None, 1)[1] if " " in line else line))
+        if got:
+            return got, "running swaybg process"
+    return None
+
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".avif", ".jxl", ".heic",
+                  ".mp4", ".webm", ".mkv", ".mov")
+
+
+def _looks_like_media_path(value):
+    v = value.strip().split("?")[0].lower()
+    return v.endswith(IMAGE_SUFFIXES) and ("/" in v or v.startswith("~"))
+
+
+def _walk_json(obj, trail=()):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _walk_json(v, trail + (str(k),))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:50]):
+            yield from _walk_json(v, trail + (str(i),))
+    elif isinstance(obj, str):
+        yield trail, obj
+
+
+def scan_quickshell(home, xdg):
+    """Where does the user's Quickshell setup say the wallpaper is? Looks through the Quickshell
+    configuration and state folders (End-4 / illogical-impulse and plain Quickshell) for JSON values
+    under a key that mentions "wallpaper", and for small text files that hold an image path.
+    Returns candidates, best first: [(raw_path, description)]."""
+    roots = [xdg / "illogical-impulse", xdg / "quickshell", home / ".local/state/quickshell",
+             home / ".local/state/illogical-impulse", home / ".cache/quickshell"]
+    found = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirs, names in os.walk(root):
+            if len(Path(dirpath).relative_to(root).parts) >= 5:
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")]
+            for n in names:
+                f = Path(dirpath) / n
+                if f.suffix.lower() not in (".json", ".txt"):
+                    continue
+                try:
+                    mtime = f.stat().st_mtime
+                except OSError:
+                    continue
+                text = read_text(f)
+                if not text:
+                    continue
+                if f.suffix.lower() == ".json":
+                    try:
+                        data = json.loads(text)
+                    except ValueError:
+                        continue
+                    for trail, value in _walk_json(data):
+                        key = ".".join(trail)
+                        if _looks_like_media_path(value) and "wallpaper" in key.lower():
+                            found.append((3, mtime, value, "%s: %s" % (f, key)))
+                else:
+                    line = next((l.strip() for l in text.splitlines() if l.strip()), "")
+                    if _looks_like_media_path(line):
+                        weight = 2 if "wall" in str(f).lower() else 1
+                        found.append((weight, mtime, line, str(f)))
+    # The file that changed last is the one that reflects the wallpaper you picked last. A JSON key that
+    # says "wallpaper" and a path file under a wallpaper folder count the same; a path file elsewhere
+    # only counts when nothing better exists. (Ranking JSON above a newer path file used to publish an
+    # old wallpaper whenever a stale config.json kept a previous path.)
+    found.sort(key=lambda c: (-(2 if c[0] >= 2 else 1), -c[1]))
+    return [(raw, desc) for _, _, raw, desc in found]
+
+
+def find_shared(home, xdg, cfg, verbose_lines=None):
+    """The wallpaper that the user's Quickshell shell shows (the same for every compositor that runs it)."""
+    if cfg.get("wallpaper_shared"):
+        return resolved(cfg["wallpaper_shared"], "sync.conf wallpaper_shared", home)
+    src = cfg.get("wallpaper_shared_from_file")
+    if src:
+        line = first_line(Path(expand(src, home)))
+        if line:
+            return resolved(line, "path stored in %s" % src, home)
+        return Resolution(reason="%s is empty or unreadable" % src)
+
+    candidates = scan_quickshell(home, xdg)
+    caelestia = first_line(home / ".local/state/caelestia/wallpaper/path.txt")
+    if caelestia:
+        candidates.append((caelestia, str(home / ".local/state/caelestia/wallpaper/path.txt")))
+    reasons = []
+    for raw, desc in candidates:
+        if verbose_lines is not None:
+            verbose_lines.append("quickshell candidate: %s  <- %s" % (raw, desc))
+        res = resolved(raw, "Quickshell: %s" % desc, home)
+        if res.ok:
+            return res
+        reasons.append(res.reason)
+    if reasons:
+        return Resolution(reason="Quickshell names a wallpaper but it is not usable: " + "; ".join(reasons[:3]))
+    return Resolution(reason="no wallpaper found in the Quickshell configuration or state "
+                             "(looked in ~/.config/illogical-impulse, ~/.config/quickshell, ~/.local/state/quickshell)")
+
+
+def find_wallpaper(name, home, xdg, cfg, verbose_lines=None):
+    """Resolve one compositor's wallpaper from its own configuration."""
+    explicit = cfg.get("wallpaper_" + name)
+    if explicit:
+        return resolved(explicit, "sync.conf wallpaper_%s" % name, home)
+    src = cfg.get("wallpaper_%s_from_file" % name)
+    if src:
+        line = first_line(Path(expand(src, home)))
+        if line:
+            return resolved(line, "path stored in %s" % src, home)
+        return Resolution(reason="%s is empty or unreadable" % src)
+
+    # The user's Quickshell shell is the wallpaper source of truth: its stored wallpaper is used for
+    # every compositor, unless sync.conf names one for that compositor or sets shared_fallback = never
+    # (for example when Niri runs swaybg while Hyprland runs the shell).
+    shared_reason = "Quickshell lookup disabled (shared_fallback = never)"
+    if cfg.get("shared_fallback", "auto").lower() != "never":
+        shared = find_shared(home, xdg, cfg, verbose_lines)
+        if shared.ok:
+            shared.how = "%s; the same image is used for every compositor that runs this shell" % shared.how
+            return shared
+        shared_reason = shared.reason
+
+    suspicious = []
+    missing_config = ""
+
+    if name == "hyprland":
+        hp = xdg / "hypr" / "hyprpaper.conf"
+        text = read_text(hp)
+        if text is not None:
+            paths = parse_hyprpaper(text)
+            if paths:
+                note = " (first of %d entries)" % len(paths) if len(set(paths)) > 1 else ""
+                return resolved(paths[0], "hyprpaper.conf%s" % note, home)
+        for f, argv in hypr_commands(xdg / "hypr"):
+            got = path_from_command(argv)
+            if got:
+                return resolved(got, "%s: %s" % (f.name, os.path.basename(argv[0]) if argv else "exec"), home)
+            if looks_wallpaper_related(argv) and not mentions_shell(argv):
+                suspicious.append("%s: %s" % (f.name, " ".join(argv)))
+    elif name == "niri":
+        cmds = niri_commands(xdg / "niri" / "config.kdl")
+        if cmds is None:
+            missing_config = "%s not found or unreadable" % (xdg / "niri" / "config.kdl")
+            cmds = []
+        for argv in cmds:
+            got = path_from_command(argv)
+            if got:
+                return resolved(got, "niri config.kdl: %s" % (os.path.basename(argv[0]) if argv else "spawn"), home)
+            if looks_wallpaper_related(argv) and not mentions_shell(argv):
+                suspicious.append(" ".join(argv))
+
+    if name == running_compositor() and cfg.get("live_query", "yes").lower() != "no":
+        live = query_running_wallpaper()
+        if live:
+            return resolved(live[0], live[1], home)
+
+    reason = "no wallpaper tool with an image path found in the %s configuration%s; %s" % (
+        name, " (%s)" % missing_config if missing_config else "", shared_reason)
+    if suspicious:
+        reason += "; these lines look wallpaper-related but cannot be resolved (set wallpaper_%s in sync.conf): %s" % (
+            name, "; ".join(suspicious[:3]))
+    else:
+        reason += "; set wallpaper_%s = /path/to/image in sync.conf" % name
+    return Resolution(reason=reason)
+
+
+# ---------------------------------------------------------------------- publish
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write(dest, data, mode=0o644):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def copy_if_changed(src, dest):
+    """Returns True if the destination was (re)written."""
+    if dest.is_file() and dest.stat().st_size == src.stat().st_size and sha256(dest) == sha256(src):
+        os.chmod(dest, 0o644)
+        return False
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            while True:
+                chunk = inp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def clean_ini_value(value):
+    return re.sub(r'[\r\n;#"]', "_", value)
+
+
+def build_user_conf(colors, mode, palette_source, wallpapers, extras, wp_dir, alt=None, alt_mode=None, alt_how=None):
+    lines = ["# Generated by sddm-pixel-bubble-sync - do not edit, it is rewritten on every sync.",
+             "[General]",
+             "generated_by=sddm-pixel-bubble-sync",
+             "generated_at=" + time.strftime("%Y-%m-%dT%H:%M:%S%z")]
+    if colors:
+        lines.append("palette_source=" + clean_ini_value(os.path.basename(palette_source.split(" (")[0])))
+        lines.append("scheme_mode=" + mode)
+        for role in ROLES:
+            if role in colors:
+                lines.append("color_%s=x%s" % (role, colors[role]))
+        if alt:
+            lines.append("alt_scheme_mode=" + alt_mode)
+            lines.append("alt_source=" + alt_how)
+            for role in ROLES:
+                if role in alt:
+                    lines.append("alt_color_%s=x%s" % (role, alt[role]))
+    keys = [k for k in COMPOSITORS + ("default",) if k in wallpapers]
+    if keys:
+        lines.append("wallpaper_keys=" + " ".join(keys))
+        for k in keys:
+            lines.append("wallpaper_%s=%s" % (k, wallpapers[k]))
+    for k in ("clock_format", "font_family"):
+        if extras.get(k):
+            lines.append("%s=%s" % (k, clean_ini_value(extras[k])))
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Publish Matugen palette and per-compositor wallpapers for the Pixel Bubble SDDM theme.")
+    ap.add_argument("--state-dir", default=None, help="publish here (default: %s)" % DEFAULT_STATE_DIR)
+    ap.add_argument("--config", default=None, help="sync.conf location (default: ~/.config/sddm-pixel-bubble/sync.conf)")
+    ap.add_argument("--colors", default=None, help="palette JSON to use instead of auto-detection")
+    ap.add_argument("--mode", choices=("auto", "dark", "light"), default=None,
+                    help="scheme to publish when the palette source contains both (default: auto)")
+    ap.add_argument("--home", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show what would be published, write nothing")
+    ap.add_argument("-q", "--quiet", action="store_true", help="only print problems")
+    ap.add_argument("-v", "--verbose", action="store_true", help="also list every published colour and every wallpaper candidate")
+    args = ap.parse_args(argv)
+
+    home = Path(args.home or os.path.expanduser("~"))
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") if not args.home else home / ".config"
+    cfg_path = Path(args.config) if args.config else xdg / "sddm-pixel-bubble" / "sync.conf"
+    cfg = parse_kv_file(cfg_path)
+    state_dir = Path(args.state_dir or cfg.get("state_dir") or DEFAULT_STATE_DIR)
+    mode_pref = args.mode or cfg.get("mode") or "auto"
+
+    def say(msg=""):
+        if not args.quiet:
+            print(msg)
+
+    problems = 0
+    say("sddm-pixel-bubble-sync -> %s%s" % (state_dir, "  (dry run)" if args.dry_run else ""))
+
+    colors, mode, alt, source, notes = find_palette(home, xdg, cfg, args.colors, mode_pref)
+    alt_mode = alt_how = None
+    if colors:
+        colors, repairs = finalize_scheme(colors, mode)
+        say("  palette   : OK   %s [%s, %d roles]" % (source, mode, len(colors)))
+        for r in repairs:
+            say("              repaired: " + r)
+        if repairs:
+            problems += 1
+            print("  palette   : NOTE the palette source had text colours without contrast (listed above as 'repaired'). "
+                  "The published colours are already corrected; the file at %s is what produced them." % source.split(" (")[0],
+                  file=sys.stderr)
+        if alt:
+            alt_mode, alt_how = ("light" if mode == "dark" else "dark"), "exact"
+        else:
+            alt, alt_mode = derive_opposite(colors, mode)
+            alt_how = "derived"
+        alt, alt_repairs = finalize_scheme(alt, alt_mode)
+        say("  day/night : %s scheme %s%s" % (alt_mode, "taken from the same palette source" if alt_how == "exact"
+                                              else "derived from the %s one by tone (same hue and chroma)" % mode,
+                                              "; %d repairs" % len(alt_repairs) if alt_repairs else ""))
+        if args.verbose:
+            for role in ROLES:
+                say("              %-26s #%s   (%s: #%s)" % (role, colors[role], alt_mode, alt.get(role, "------")))
+    else:
+        problems += 1
+        print("  palette   : NOT FOUND - the theme will use its neutral grey fallback", file=sys.stderr)
+        for n in notes:
+            print("              " + n, file=sys.stderr)
+
+    results = {}
+    wp_notes = [] if args.verbose else None
+    for name in COMPOSITORS:
+        results[name] = find_wallpaper(name, home, xdg, cfg, wp_notes)
+    if cfg.get("wallpaper_default"):
+        results["default"] = resolved(cfg["wallpaper_default"], "sync.conf wallpaper_default", home)
+
+    for name, res in results.items():
+        label = (name.capitalize() if name != "default" else "Default").ljust(9)
+        if res.ok:
+            say("  %s : OK   %s  [%s]" % (label, res.path, res.how))
+            if res.ext == ".webp":
+                say("              note: WebP needs qt6-imageformats (Qt 5 greeter: qt5-imageformats) for the greeter to decode it")
+        else:
+            problems += 1
+            print("  %s : NOT RESOLVED - no wallpaper is published for it; the theme shows the palette backdrop for that session" % label, file=sys.stderr)
+            print("              " + res.reason, file=sys.stderr)
+
+    if wp_notes:
+        for line in dict.fromkeys(wp_notes):
+            say("  " + line)
+    if args.dry_run:
+        say("dry run: nothing written")
+        return 3 if problems else 0
+
+    wp_dir = state_dir / "wallpapers"
+    try:
+        wp_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o755)
+        os.chmod(wp_dir, 0o755)
+    except OSError as e:
+        print("error: cannot create %s: %s\n       Run install.sh first (it creates this directory for your user)." % (wp_dir, e), file=sys.stderr)
+        return 1
+
+    published = {}
+    keep = set()
+    for name, res in results.items():
+        if not res.ok:
+            continue
+        dest = wp_dir / ("%s%s" % (name, res.ext))
+        try:
+            changed = copy_if_changed(res.path, dest)
+        except OSError as e:
+            problems += 1
+            print("  %s : could not copy %s (%s)" % (name, res.path, e), file=sys.stderr)
+            continue
+        published[name] = str(dest)
+        keep.add(dest.name)
+        if changed:
+            say("  copied    : %s -> %s" % (res.path.name, dest))
+
+    # remove wallpapers of keys that are no longer resolved (only files this helper names)
+    for f in wp_dir.iterdir():
+        if f.is_file() and f.name not in keep and re.fullmatch(r"(niri|hyprland|default)\.(png|jpg|webp|bmp|gif)|\.tmp-.*", f.name):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+    conf = build_user_conf(colors, mode, source or "", published, cfg, wp_dir, alt, alt_mode, alt_how)
+    try:
+        atomic_write(state_dir / "theme.conf.user", conf.encode("utf-8"))
+    except OSError as e:
+        print("error: cannot write %s: %s" % (state_dir / "theme.conf.user", e), file=sys.stderr)
+        return 1
+    say("  wrote     : %s" % (state_dir / "theme.conf.user"))
+    say("Done. The new palette/wallpapers appear the next time the SDDM greeter starts" if not problems
+        else "Done with problems (see above). Everything that could be resolved was published.")
+    return 3 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

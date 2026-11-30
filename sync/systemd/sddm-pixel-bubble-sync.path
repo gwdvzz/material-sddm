@@ -1,0 +1,17 @@
+[Unit]
+Description=Re-publish the login screen wallpaper and palette when they change
+
+[Path]
+# No polling: systemd uses inotify, so this costs nothing while nothing changes.
+# End-4 / illogical-impulse: the wallpaper switcher rewrites these files
+PathChanged=%h/.config/illogical-impulse/config.json
+PathChanged=%h/.local/state/quickshell/user/generated/wallpaper/path.txt
+PathChanged=%h/.local/state/quickshell/user/generated/colors.json
+# Caelestia
+PathChanged=%h/.local/state/caelestia/wallpaper/path.txt
+# your own sync settings
+PathChanged=%h/.config/sddm-pixel-bubble/sync.conf
+Unit=sddm-pixel-bubble-sync.service
+
+[Install]
+WantedBy=default.target
